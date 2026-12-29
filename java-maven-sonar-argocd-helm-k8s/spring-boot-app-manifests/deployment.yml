@@ -16,6 +16,6 @@ spec:
     spec:
       containers:
       - name: spring-boot-app
-        image: 678524951201.dkr.ecr.ap-south-2.amazonaws.com/docker-agent-project:36
+        image: 678524951201.dkr.ecr.ap-south-2.amazonaws.com/docker-agent-project:37
         ports:
         - containerPort: 8080
