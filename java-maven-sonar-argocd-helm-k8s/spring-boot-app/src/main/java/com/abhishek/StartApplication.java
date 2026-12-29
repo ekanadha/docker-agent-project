@@ -12,7 +12,7 @@ public class StartApplication {
 
     @GetMapping("/")
     public String index(final Model model) {
-        model.addAttribute("title", "I have successfuly built a sprint boot application using git, jenkins, Maven and using Argo CD, deploy on the k8s");
+        model.addAttribute("title", "I have successfuly built a sprint boot application using git, jenkins, Maven,docker and using Argo CD, deploy on the k8s");
         model.addAttribute("msg", "This application is deployed on to Kubernetes using Argo CD");
         return "index";
     }
