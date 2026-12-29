@@ -1,6 +1,10 @@
 pipeline {
     agent any
 
+    environment {
+        RUN_CI = 'false'
+    }
+
     stages {
 
         stage('Git Checkout') {
@@ -9,127 +13,193 @@ pipeline {
                     url: 'https://github.com/ekanadha/docker-agent-project.git'
             }
         }
-      stage('Maven Build') {
+
+        stage('Detect Changes') {
+            steps {
+                script {
+                    def previousCommit = env.GIT_PREVIOUS_SUCCESSFUL_COMMIT
+
+                    if (!previousCommit) {
+                        previousCommit = sh(
+                            script: 'git rev-parse HEAD^ 2>/dev/null || true',
+                            returnStdout: true
+                        ).trim()
+                    }
+
+                    def changedFiles
+
+                    if (previousCommit) {
+                        changedFiles = sh(
+                            script: "git diff --name-only ${previousCommit} HEAD",
+                            returnStdout: true
+                        ).trim()
+                    } else {
+                        changedFiles = sh(
+                            script: 'git ls-tree -r --name-only HEAD',
+                            returnStdout: true
+                        ).trim()
+                    }
+
+                    echo "Changed files:\n${changedFiles}"
+
+                    def appPath = 'java-maven-sonar-argocd-helm-k8s/spring-boot-app/'
+
+                    def appChanged = changedFiles
+                        .split('\n')
+                        .any { it.startsWith(appPath) }
+
+                    if (appChanged) {
+                        env.RUN_CI = 'true'
+                        echo 'Application code changed. Running CI/CD pipeline.'
+                    } else {
+                        echo 'No application changes detected. Skipping CI/CD pipeline.'
+                    }
+                }
+            }
+        }
+
+        stage('Maven Build') {
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
             steps {
                 dir('java-maven-sonar-argocd-helm-k8s/spring-boot-app') {
                     sh 'mvn -version'
                     sh 'mvn clean package -DskipTests'
                 }
             }
-        }  
+        }
+
         stage('SonarQube Analysis') {
-    steps {
-        dir('java-maven-sonar-argocd-helm-k8s/spring-boot-app') {
-            withSonarQubeEnv('SonarQube') {
-                sh '''
-                     mvn clean verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
-                    -Dsonar.projectKey=spring-boot-app \
-                    -Dsonar.projectName=spring-boot-app
-                '''
-               }
-           }
-        }
-     }
-    stage('Quality Gate') {
-     steps {
-        timeout(time: 5, unit: 'MINUTES') {
-            script {
-                def qg = waitForQualityGate()
-
-                if (qg.status != 'OK') {
-                    error "Quality Gate failed: ${qg.status}"
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                dir('java-maven-sonar-argocd-helm-k8s/spring-boot-app') {
+                    withSonarQubeEnv('SonarQube') {
+                        sh '''
+                            mvn clean verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+                            -Dsonar.projectKey=spring-boot-app \
+                            -Dsonar.projectName=spring-boot-app
+                        '''
+                    }
                 }
-
-                echo "Quality Gate Passed!"
-                }
-              }
-           }
+            }
         }
+
+        stage('Quality Gate') {
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    script {
+                        def qg = waitForQualityGate()
+
+                        if (qg.status != 'OK') {
+                            error "Quality Gate failed: ${qg.status}"
+                        }
+
+                        echo 'Quality Gate Passed!'
+                    }
+                }
+            }
+        }
+
         stage('Docker Build') {
-    steps {
-        dir('java-maven-sonar-argocd-helm-k8s/spring-boot-app') {
-            sh '''
-                docker build -t spring-boot-app:${BUILD_NUMBER} .
-            '''
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                dir('java-maven-sonar-argocd-helm-k8s/spring-boot-app') {
+                    sh '''
+                        docker build -t spring-boot-app:${BUILD_NUMBER} .
+                    '''
+                }
+            }
+        }
+
+        stage('Trivy Image Scan') {
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                sh '''
+                    trivy image \
+                      --scanners vuln,secret \
+                      --severity HIGH,CRITICAL \
+                      --format json \
+                      --output trivy-report.json \
+                      spring-boot-app:${BUILD_NUMBER}
+                '''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-report.json',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Push Image to ECR') {
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                script {
+                    def ecrRegistry = '678524951201.dkr.ecr.ap-south-2.amazonaws.com'
+                    def ecrRepository = 'docker-agent-project'
+                    def imageTag = "${BUILD_NUMBER}"
+
+                    sh """
+                        aws ecr get-login-password --region ap-south-2 |
+                        docker login --username AWS --password-stdin ${ecrRegistry}
+
+                        docker tag spring-boot-app:${imageTag} \
+                            ${ecrRegistry}/${ecrRepository}:${imageTag}
+
+                        docker push ${ecrRegistry}/${ecrRepository}:${imageTag}
+                    """
+                }
+            }
+        }
+
+        stage('Update GitOps Manifest') {
+            when {
+                expression { env.RUN_CI == 'true' }
+            }
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'github-gitops-token',
+                    usernameVariable: 'GIT_USERNAME',
+                    passwordVariable: 'GIT_PASSWORD'
+                )]) {
+                    sh '''
+                        set -e
+
+                        IMAGE="678524951201.dkr.ecr.ap-south-2.amazonaws.com/docker-agent-project:${BUILD_NUMBER}"
+
+                        MANIFEST="java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml"
+
+                        git config user.name "Jenkins CI"
+                        git config user.email "jenkins@example.com"
+
+                        sed -i "s|image: .*|image: ${IMAGE}|" "$MANIFEST"
+
+                        git add "$MANIFEST"
+
+                        if git diff --cached --quiet; then
+                            echo "No manifest changes detected"
+                        else
+                            git commit -m "Update application image to ${BUILD_NUMBER}"
+
+                            git push https://${GIT_USERNAME}:${GIT_PASSWORD}@github.com/ekanadha/docker-agent-project.git HEAD:main
+                        fi
+
+                        echo "GitOps manifest updated successfully"
+                    '''
+                }
+            }
         }
     }
 }
-stage('Trivy Image Scan') {
-    steps {
-        sh '''
-            trivy image \
-              --scanners vuln,secret \
-              --severity HIGH,CRITICAL \
-              --format json \
-              --output trivy-report.json \
-              spring-boot-app:${BUILD_NUMBER}
-        '''
-    }
-
-    post {
-        always {
-            archiveArtifacts artifacts: 'trivy-report.json',
-                             allowEmptyArchive: true
-        }
-    }
-}
-stage('Push Image to ECR') {
-    steps {
-        script {
-            def ecrRegistry = '678524951201.dkr.ecr.ap-south-2.amazonaws.com'
-            def ecrRepository = 'docker-agent-project'
-            def imageTag = "${BUILD_NUMBER}"
-
-            sh """
-                aws ecr get-login-password --region ap-south-2 |
-                docker login --username AWS --password-stdin ${ecrRegistry}
-
-                docker tag spring-boot-app:${imageTag} \
-                    ${ecrRegistry}/${ecrRepository}:${imageTag}
-
-                docker push ${ecrRegistry}/${ecrRepository}:${imageTag}
-            """
-        }
-    }
-}
-stage('Update GitOps Manifest') {
-    steps {
-        withCredentials([usernamePassword(
-            credentialsId: 'github-gitops-token',
-            usernameVariable: 'GIT_USERNAME',
-            passwordVariable: 'GIT_PASSWORD'
-        )]) {
-            sh '''
-                set -e
-
-                IMAGE="678524951201.dkr.ecr.ap-south-2.amazonaws.com/docker-agent-project:${BUILD_NUMBER}"
-
-                MANIFEST="java-maven-sonar-argocd-helm-k8s/spring-boot-app-manifests/deployment.yml"
-
-                # Configure Git identity
-                git config user.name "Jenkins CI"
-                git config user.email "jenkins@example.com"
-
-                # Update only the image field
-                sed -i "s|image: .*|image: ${IMAGE}|" "$MANIFEST"
-
-                # Stage only the Kubernetes deployment manifest
-                git add "$MANIFEST"
-
-                # Commit and push
-                if git diff --cached --quiet; then
-                    echo "No manifest changes detected"
-                else
-                    git commit -m "Update application image to ${BUILD_NUMBER}"
-                    
-                    git push https://${GIT_USERNAME}:${GIT_PASSWORD}@github.com/ekanadha/docker-agent-project.git HEAD:main
-                fi
-
-                echo "GitOps manifest updated successfully"
-            '''
-        }
-    }
-}
-
-}
-}    
