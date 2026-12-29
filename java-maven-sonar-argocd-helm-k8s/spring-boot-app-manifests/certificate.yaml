@@ -1,0 +1,13 @@
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: sathishji-online-tls
+  namespace: default
+spec:
+  secretName: sathishji-online-tls
+  issuerRef:
+    name: letsencrypt-staging
+    kind: ClusterIssuer
+  dnsNames:
+    - sathishji.online
+    - www.sathishji.online
